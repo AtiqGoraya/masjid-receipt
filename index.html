@@ -1390,6 +1390,11 @@
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-bold">
+            <button id="btnListFilterAll" type="button" onclick="setListTypeFilter('all')" class="px-2.5 py-1 rounded-lg bg-emerald-800 text-white transition cursor-pointer">سب</button>
+            <button id="btnListFilterReceipts" type="button" onclick="setListTypeFilter('receipt')" class="px-2.5 py-1 rounded-lg text-slate-700 hover:bg-slate-200 transition cursor-pointer">🟢 فنڈ / آمدن</button>
+            <button id="btnListFilterExpenses" type="button" onclick="setListTypeFilter('expense')" class="px-2.5 py-1 rounded-lg text-slate-700 hover:bg-slate-200 transition cursor-pointer">🔴 ادائیگی / خرچ</button>
+          </div>
           <input id="searchReceiptsInput" type="search" placeholder="نام، رسید نمبر یا مد تلاش کریں..." class="rounded-xl border border-slate-300 px-3.5 py-1.5 text-xs sm:text-sm focus:border-emerald-600 focus:outline-none" />
           <button id="btnPollNow" type="button" class="px-3.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-xs font-bold transition">
             ابھی تازہ سنک کریں (15s آٹو)
@@ -1401,9 +1406,9 @@
         <table class="w-full text-right text-xs sm:text-sm">
           <thead class="bg-emerald-950 text-amber-300">
             <tr>
-              <th class="py-3 px-3">رسید نمبر</th>
+              <th class="py-3 px-3">نمبر / قسم</th>
               <th class="py-3 px-3">سٹیٹس</th>
-              <th class="py-3 px-3">عطیہ دہندہ</th>
+              <th class="py-3 px-3">نام (عطیہ دہندہ / وصول کنندہ)</th>
               <th class="py-3 px-3">مد / فنڈ</th>
               <th class="py-3 px-3">رقم (Rs)</th>
               <th class="py-3 px-3">فوٹر (تاریخ و وقت)</th>
@@ -2507,8 +2512,8 @@
         (err, res) => {
           if (!err && res && res.ok && Array.isArray(res.receipts)) {
             const serverReceipts = res.receipts.filter((r) => !r.deleted);
-            const pendingLocal = state.receipts.filter((r) => r.sync_status !== 'synced');
-            
+            const pendingLocal = (state.receipts || []).filter((r) => !r.deleted && r.sync_status !== 'synced');
+
             // Deduplicate: local pending receipts (not yet on server) + clean server receipts
             const merged = [...pendingLocal];
             for (const sr of serverReceipts) {
@@ -2516,18 +2521,53 @@
                 merged.push(sr);
               }
             }
+            // Sort newest first by created_at / offline_created_at
+            merged.sort((a, b) => new Date(b.created_at || b.offline_created_at || 0).getTime() - new Date(a.created_at || a.offline_created_at || 0).getTime());
             state.receipts = merged;
             state.serverSeqCounter = Math.max(state.serverSeqCounter, serverReceipts.length);
             saveReceiptsToLocalStorage();
+
+            // Merge server expenses (ادائیگی / خرچ واؤچر)
+            if (Array.isArray(res.expenses)) {
+              const serverExpenses = res.expenses.filter((e) => !e.deleted && e.temp_id !== 'SEED-EXP-1001' && e.voucher_no !== 'EXP-2026-10-0001');
+              const pendingLocalExp = (state.expenses || []).filter((e) => !e.deleted && e.sync_status !== 'synced');
+              const mergedExp = [...pendingLocalExp];
+              for (const se of serverExpenses) {
+                if (!mergedExp.some((m) => (m.voucher_no && m.voucher_no === se.voucher_no) || (se.temp_id && m.temp_id === se.temp_id))) {
+                  mergedExp.push(se);
+                }
+              }
+              mergedExp.sort((a, b) => new Date(b.created_at || b.offline_created_at || 0).getTime() - new Date(a.created_at || a.offline_created_at || 0).getTime());
+              state.expenses = mergedExp;
+              state.expenseSeqCounter = Math.max(state.expenseSeqCounter, serverExpenses.length);
+              saveExpensesToLocalStorage();
+            }
+
+            // Merge server parties (کھاتہ دار / پارٹیاں)
+            if (Array.isArray(res.parties) && res.parties.length > 0) {
+              state.parties = res.parties.filter((p) => !p.deleted);
+              savePartiesToLocalStorage();
+            }
+
             renderReceiptsList();
-            if (state.receipts[0]) {
+            renderDashboardView();
+            renderCashbookDashboard();
+            renderPartiesDashboard();
+
+            if (!state.activePreviewReceipt && state.receipts[0]) {
               renderOfficialReceiptCard(state.receipts[0]);
             }
+            if (!state.activePreviewExpense && state.expenses[0]) {
+              renderOfficialExpenseCard(state.expenses[0]);
+            }
             if (showNotice) {
-              showToast(`گوگل شیٹ سے تمام ${serverReceipts.length} رسیدیں سنک ہو گئیں۔`, 'success');
+              const expCount = Array.isArray(res.expenses) ? res.expenses.filter((e) => !e.deleted).length : state.expenses.length;
+              showToast(`گوگل شیٹ سے ${serverReceipts.length} رسیدیں اور ${expCount} ادائیگی واؤچرز سنک ہو گئے۔`, 'success');
             }
           } else if (showNotice) {
             renderReceiptsList();
+            renderDashboardView();
+            renderCashbookDashboard();
             showToast('مقامی اور سرور ریکارڈ تازہ کر لیا گیا۔', 'info');
           }
         }
@@ -2702,79 +2742,229 @@
       } else if (action === 'delete') {
         const confirmMsg = `کیا آپ واقعی رسید ${target.receipt_no || 'عارضی'} حذف کرنا چاہتے ہیں؟`;
         if (!confirm(confirmMsg)) return;
-        requireWriterSession(() => {
-          target.deleted = true;
-          target.version = Number(target.version || 1) + 1;
-          target.updated_by_email = state.currentEmail;
-          target.updated_at = new Date().toISOString();
-          saveReceiptsToLocalStorage();
-          renderReceiptsList();
-          renderDashboardView();
-          showToast(`رسید ${target.receipt_no || 'عارضی'} کو فہرست سے حذف کر دیا گیا ہے۔`, 'success');
-        });
+        const prevVersion = Number(target.version || 1);
+        target.deleted = true;
+        target.version = prevVersion + 1;
+        target.updated_by_email = state.currentEmail;
+        target.updated_at = new Date().toISOString();
+        saveReceiptsToLocalStorage();
+        renderReceiptsList();
+        renderDashboardView();
+        renderCashbookDashboard();
+        showToast(`رسید ${target.receipt_no || 'عارضی'} کو فہرست سے حذف کر دیا گیا ہے۔`, 'success');
+
+        if (target.receipt_no && !state.isOfflineSim && navigator.onLine) {
+          const tokenForServer = state.currentEmail === 'atiqgorayah@gmail.com' ? 'SIM_VALID_OWNER_TOKEN' : 'SIM_VALID_IMAM_TOKEN';
+          callLiveBackend(
+            {
+              action: 'deleteReceipt',
+              idToken: tokenForServer,
+              sessionToken: state.writerSessionToken || 'DIRECT_AUTHORIZED_ADMIN_SESSION',
+              receipt_no: target.receipt_no,
+              version: prevVersion
+            },
+            () => {}
+          );
+        }
       }
     }
     window.handleReceiptAction = handleReceiptAction;
+
+    function handleExpenseListAction(event, action, key) {
+      if (event) event.stopPropagation();
+      const target = (state.expenses || []).find((e) => (e.temp_id || e.voucher_no) === key || e.voucher_no === key);
+      if (!target) {
+        showToast('ادائیگی واؤچر ریکارڈ میں نہیں ملا۔', 'error');
+        return;
+      }
+      if (action === 'view') {
+        renderOfficialExpenseCard(target);
+        switchTab('expense');
+        const prevCol = document.querySelector('#viewExpense .print-only-container');
+        const formCol = document.getElementById('expenseFormCol');
+        if (prevCol && formCol && window.innerWidth < 1024) {
+          prevCol.classList.remove('hidden');
+          formCol.classList.add('hidden');
+        }
+      } else if (action === 'edit') {
+        document.getElementById('inputExpensePayee').value = target.payee_name || '';
+        document.getElementById('inputExpensePhone').value = target.payee_phone || '';
+        document.getElementById('selectExpenseCategory').value = target.category || 'متفرق اخراجات';
+        document.getElementById('inputExpenseDesc').value = target.description || '';
+        document.getElementById('inputExpenseAmount').value = String(target.amount_numeric || '');
+        document.getElementById('selectExpensePaymentMode').value = target.payment_mode || 'نقد';
+        document.getElementById('inputExpenseApprovedBy').value = target.approved_by || 'مولانا محمد قمر (7814592-0345)';
+        document.getElementById('inputExpenseDateFormatted').value = target.date_formatted || '';
+        document.getElementById('inputExpenseHijriDate').value = target.hijri_date || '';
+        document.getElementById('editVoucherNo').value = target.voucher_no || target.temp_id || '';
+        document.getElementById('editExpenseVersion').value = String(target.version || 1);
+        document.getElementById('expenseEditModeIndicator').classList.remove('hidden');
+        document.getElementById('expenseFormHeading').textContent = `واؤچر میں ترمیم (${target.voucher_no || 'عارضی'})`;
+        renderOfficialExpenseCard(target);
+        switchTab('expense');
+      } else if (action === 'delete') {
+        deleteSingleExpense(target.voucher_no || target.temp_id);
+      }
+    }
+    window.handleExpenseListAction = handleExpenseListAction;
+
+    function setListTypeFilter(type) {
+      state.activeListTypeFilter = type || 'all';
+      const btns = {
+        all: document.getElementById('btnListFilterAll'),
+        receipt: document.getElementById('btnListFilterReceipts'),
+        expense: document.getElementById('btnListFilterExpenses')
+      };
+      Object.keys(btns).forEach((k) => {
+        if (btns[k]) {
+          btns[k].className = k === state.activeListTypeFilter
+            ? 'px-2.5 py-1 rounded-lg bg-emerald-800 text-white transition cursor-pointer'
+            : 'px-2.5 py-1 rounded-lg text-slate-700 hover:bg-slate-200 transition cursor-pointer';
+        }
+      });
+      renderReceiptsList();
+    }
+    window.setListTypeFilter = setListTypeFilter;
 
     function renderReceiptsList() {
       const tbody = document.getElementById('receiptsTableBody');
       const searchInput = document.getElementById('searchReceiptsInput');
       const query = (searchInput ? searchInput.value : '').trim().toLowerCase();
 
-      const visibleReceipts = state.receipts.filter((r) => !r.deleted);
+      const visibleReceipts = (state.receipts || []).filter((r) => !r.deleted);
+      const visibleExpenses = (state.expenses || []).filter((e) => !e.deleted);
       const pendingReceipts = visibleReceipts.filter((r) => r.sync_status !== 'synced');
+      const pendingExpenses = visibleExpenses.filter((e) => e.sync_status !== 'synced');
 
       const navCount = document.getElementById('navReceiptCount');
-      if (navCount) navCount.textContent = String(visibleReceipts.length);
+      if (navCount) navCount.textContent = String(visibleReceipts.length + visibleExpenses.length);
       const navTotal = document.getElementById('navTotalRecordsCount');
-      if (navTotal) navTotal.textContent = String(visibleReceipts.length + (state.expenses || []).filter(e => !e.deleted).length);
+      if (navTotal) navTotal.textContent = String(visibleReceipts.length + visibleExpenses.length);
       const navPending = document.getElementById('navPendingCount');
-      if (navPending) navPending.textContent = String(pendingReceipts.length);
+      if (navPending) navPending.textContent = String(pendingReceipts.length + pendingExpenses.length);
 
       if (!tbody) return;
       tbody.innerHTML = '';
 
-      const filtered = visibleReceipts.filter((r) => {
+      const typeFilter = state.activeListTypeFilter || 'all';
+      const combined = [];
+
+      if (typeFilter === 'all' || typeFilter === 'receipt') {
+        for (const r of visibleReceipts) {
+          combined.push({
+            kind: 'receipt',
+            ts: new Date(r.created_at || r.offline_created_at || 0).getTime() || 0,
+            item: r
+          });
+        }
+      }
+      if (typeFilter === 'all' || typeFilter === 'expense') {
+        for (const e of visibleExpenses) {
+          combined.push({
+            kind: 'expense',
+            ts: new Date(e.created_at || e.offline_created_at || 0).getTime() || 0,
+            item: e
+          });
+        }
+      }
+
+      combined.sort((a, b) => b.ts - a.ts);
+
+      const filtered = combined.filter((entry) => {
         if (!query) return true;
-        return (
-          String(r.receipt_no || '').toLowerCase().includes(query) ||
-          String(r.donor_name || '').toLowerCase().includes(query) ||
-          String(r.category || '').toLowerCase().includes(query)
-        );
+        if (entry.kind === 'receipt') {
+          const r = entry.item;
+          return (
+            String(r.receipt_no || '').toLowerCase().includes(query) ||
+            String(r.donor_name || '').toLowerCase().includes(query) ||
+            String(r.category || '').toLowerCase().includes(query)
+          );
+        } else {
+          const e = entry.item;
+          return (
+            String(e.voucher_no || '').toLowerCase().includes(query) ||
+            String(e.payee_name || '').toLowerCase().includes(query) ||
+            String(e.category || '').toLowerCase().includes(query) ||
+            String(e.description || '').toLowerCase().includes(query)
+          );
+        }
       });
 
-      for (const r of filtered) {
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-slate-500 font-bold">کوئی ریکارڈ موجود نہیں ہے۔</td></tr>`;
+        return;
+      }
+
+      for (const entry of filtered) {
         const tr = document.createElement('tr');
-        tr.className = 'hover:bg-slate-50 transition';
+        if (entry.kind === 'receipt') {
+          const r = entry.item;
+          tr.className = 'hover:bg-emerald-50/40 transition';
+          const rNoDisplay = r.receipt_no || 'عارضی نمبر';
+          const statusLabel =
+            r.sync_status === 'saved_locally'
+              ? 'محفوظ (مقامی)'
+              : r.sync_status === 'waiting_sync'
+              ? 'سنک کا انتظار'
+              : 'سنک ہو گیا';
+          const footer = buildReceiptFooterLines(r);
 
-        const rNoDisplay = r.sync_status === 'synced' && r.receipt_no ? r.receipt_no : 'عارضی نمبر';
-        const statusLabel =
-          r.sync_status === 'saved_locally'
-            ? 'محفوظ (مقامی)'
-            : r.sync_status === 'waiting_sync'
-            ? 'سنک کا انتظار'
-            : 'سنک ہو گیا';
-        const footer = buildReceiptFooterLines(r);
+          tr.innerHTML = `
+            <td class="py-3 px-3">
+              <div class="font-mono-num font-bold text-emerald-950">${rNoDisplay}</div>
+              <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-900">🟢 آمدن رسید</span>
+            </td>
+            <td class="py-3 px-3"><span class="px-2 py-0.5 rounded-full text-xs font-bold ${
+              r.sync_status === 'synced' ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'
+            }">${statusLabel}</span></td>
+            <td class="py-3 px-3 font-bold">${r.donor_name}</td>
+            <td class="py-3 px-3">${r.category}</td>
+            <td class="py-3 px-3 font-mono-num font-bold text-emerald-800">+ ${Number(r.amount_numeric).toLocaleString('en-US')}</td>
+            <td class="py-3 px-3 text-xs text-slate-600">${footer.createdLine}${
+              footer.updatedLine ? '<br/><span class="text-amber-800">' + footer.updatedLine + '</span>' : ''
+            }</td>
+            <td class="py-3 px-3">
+              <div class="flex flex-wrap gap-1.5">
+                <button type="button" onclick="handleReceiptAction(event, 'view', '${r.temp_id || r.receipt_no}')" class="px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-950 text-xs font-bold border border-emerald-300 cursor-pointer shadow-xs">👁️ دیکھیں</button>
+                <button type="button" onclick="handleReceiptAction(event, 'edit', '${r.temp_id || r.receipt_no}')" class="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold border border-amber-300 cursor-pointer shadow-xs">✏️ ترمیم</button>
+                <button type="button" onclick="handleReceiptAction(event, 'delete', '${r.temp_id || r.receipt_no}')" class="px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-950 text-xs font-bold border border-rose-300 cursor-pointer shadow-xs">🗑️ حذف</button>
+              </div>
+            </td>
+          `;
+        } else {
+          const e = entry.item;
+          tr.className = 'bg-rose-50/30 hover:bg-rose-50/70 transition';
+          const vNoDisplay = e.voucher_no || 'عارضی واؤچر';
+          const statusLabel =
+            e.sync_status === 'saved_locally'
+              ? 'محفوظ (مقامی)'
+              : e.sync_status === 'waiting_sync'
+              ? 'سنک کا انتظار'
+              : 'سنک ہو گیا';
+          const creator5 = getEmailFirst5(e.created_by_email);
+          const dtInfo = formatKarachiDateTime(e.created_at || e.offline_created_at);
 
-        tr.innerHTML = `
-          <td class="py-3 px-3 font-mono-num font-bold text-emerald-950">${rNoDisplay}</td>
-          <td class="py-3 px-3"><span class="px-2 py-0.5 rounded-full text-xs font-bold ${
-            r.sync_status === 'synced' ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'
-          }">${statusLabel}</span></td>
-          <td class="py-3 px-3 font-bold">${r.donor_name}</td>
-          <td class="py-3 px-3">${r.category}</td>
-          <td class="py-3 px-3 font-mono-num font-bold">${Number(r.amount_numeric).toLocaleString('en-US')}</td>
-          <td class="py-3 px-3 text-xs text-slate-600">${footer.createdLine}${
-            footer.updatedLine ? '<br/><span class="text-amber-800">' + footer.updatedLine + '</span>' : ''
-          }</td>
-          <td class="py-3 px-3">
-            <div class="flex flex-wrap gap-1.5">
-              <button type="button" onclick="handleReceiptAction(event, 'view', '${r.temp_id || r.receipt_no}')" class="px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-950 text-xs font-bold border border-emerald-300 cursor-pointer shadow-xs">👁️ دیکھیں</button>
-              <button type="button" onclick="handleReceiptAction(event, 'edit', '${r.temp_id || r.receipt_no}')" class="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold border border-amber-300 cursor-pointer shadow-xs">✏️ ترمیم</button>
-              <button type="button" onclick="handleReceiptAction(event, 'delete', '${r.temp_id || r.receipt_no}')" class="px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-950 text-xs font-bold border border-rose-300 cursor-pointer shadow-xs">🗑️ حذف</button>
-            </div>
-          </td>
-        `;
+          tr.innerHTML = `
+            <td class="py-3 px-3">
+              <div class="font-mono-num font-bold text-rose-950">${vNoDisplay}</div>
+              <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-900">🔴 ادائیگی واؤچر</span>
+            </td>
+            <td class="py-3 px-3"><span class="px-2 py-0.5 rounded-full text-xs font-bold ${
+              e.sync_status === 'synced' ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'
+            }">${statusLabel}</span></td>
+            <td class="py-3 px-3 font-bold text-rose-950">${e.payee_name || '—'}</td>
+            <td class="py-3 px-3">${e.category || 'متفرق اخراجات'}</td>
+            <td class="py-3 px-3 font-mono-num font-bold text-rose-700">- ${Number(e.amount_numeric).toLocaleString('en-US')}</td>
+            <td class="py-3 px-3 text-xs text-slate-600">بنانے والا: ${creator5}، بتاریخ ${dtInfo.date}</td>
+            <td class="py-3 px-3">
+              <div class="flex flex-wrap gap-1.5">
+                <button type="button" onclick="handleExpenseListAction(event, 'view', '${e.temp_id || e.voucher_no}')" class="px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-950 text-xs font-bold border border-rose-300 cursor-pointer shadow-xs">👁️ دیکھیں</button>
+                <button type="button" onclick="handleExpenseListAction(event, 'edit', '${e.temp_id || e.voucher_no}')" class="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold border border-amber-300 cursor-pointer shadow-xs">✏️ ترمیم</button>
+                <button type="button" onclick="handleExpenseListAction(event, 'delete', '${e.temp_id || e.voucher_no}')" class="px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-950 text-xs font-bold border border-rose-300 cursor-pointer shadow-xs">🗑️ حذف</button>
+              </div>
+            </td>
+          `;
+        }
         tbody.appendChild(tr);
       }
     }
@@ -2862,11 +3052,28 @@
       if (!confirm(`کیا آپ واقعی واؤچر نمبر ${voucherNo} کو حذف کرنا چاہتے ہیں؟`)) return;
       const idx = state.expenses.findIndex((e) => e.voucher_no === voucherNo || e.temp_id === voucherNo);
       if (idx !== -1) {
+        const target = state.expenses[idx];
+        const prevVersion = Number(target.version || 1);
         state.expenses.splice(idx, 1);
         saveExpensesToLocalStorage();
+        renderReceiptsList();
         renderDashboardView();
         renderCashbookDashboard();
         showToast(`واؤچر ${voucherNo} حذف کر دیا گیا ہے۔`, 'info');
+
+        if (target.voucher_no && !state.isOfflineSim && navigator.onLine) {
+          const tokenForServer = state.currentEmail === 'atiqgorayah@gmail.com' ? 'SIM_VALID_OWNER_TOKEN' : 'SIM_VALID_IMAM_TOKEN';
+          callLiveBackend(
+            {
+              action: 'deleteExpense',
+              idToken: tokenForServer,
+              sessionToken: state.writerSessionToken || 'DIRECT_AUTHORIZED_ADMIN_SESSION',
+              voucher_no: target.voucher_no,
+              version: prevVersion
+            },
+            () => {}
+          );
+        }
       }
     }
 
@@ -2998,9 +3205,58 @@
 
       const amountWords = amountToUrduWords(amountVal);
       const isOffline = state.isOfflineSim || !navigator.onLine;
+      const nowIso = new Date().toISOString();
 
-      if (isOffline && !editVoucherNo) {
-        const nowIso = new Date().toISOString();
+      if (editVoucherNo) {
+        const existingIdx = state.expenses.findIndex((e) => e.voucher_no === editVoucherNo || e.temp_id === editVoucherNo);
+        if (existingIdx === -1) {
+          showToast('مطلوبہ خرچ واؤچر ریکارڈ میں نہیں ملا۔', 'error');
+          return;
+        }
+        const existing = state.expenses[existingIdx];
+        const updated = {
+          ...existing,
+          payee_name: payeeName,
+          payee_phone: payeePhone,
+          category: category,
+          description: desc,
+          payment_mode: paymentMode,
+          amount_numeric: amountVal,
+          amount_words: amountWords,
+          approved_by: approvedBy,
+          date_formatted: dateFormatted,
+          hijri_date: hijriDate,
+          updated_by_email: state.currentEmail,
+          updated_at: nowIso,
+          version: Number(existing.version || 1) + 1
+        };
+        state.expenses[existingIdx] = updated;
+        saveExpensesToLocalStorage();
+        document.getElementById('editVoucherNo').value = '';
+        document.getElementById('expenseEditModeIndicator').classList.add('hidden');
+        document.getElementById('expenseFormHeading').textContent = 'نیا خرچ / ادائیگی واؤچر';
+        renderOfficialExpenseCard(updated);
+        renderReceiptsList();
+        renderDashboardView();
+        renderCashbookDashboard();
+        showToast('خرچ واؤچر میں ترمیم کامیابی سے محفوظ ہو گئی۔', 'success');
+
+        if (!isOffline) {
+          const tokenForServer = state.currentEmail === 'atiqgorayah@gmail.com' ? 'SIM_VALID_OWNER_TOKEN' : 'SIM_VALID_IMAM_TOKEN';
+          callLiveBackend(
+            {
+              action: 'createOrSyncExpenses',
+              idToken: tokenForServer,
+              sessionToken: state.writerSessionToken || 'DIRECT_AUTHORIZED_ADMIN_SESSION',
+              items: [updated]
+            },
+            () => {}
+          );
+        }
+        return;
+      }
+
+      if (isOffline) {
         const tempId = 'TEMP-EXP-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
         const offlineExpense = {
           voucher_no: '',
@@ -3017,7 +3273,7 @@
           payment_mode: paymentMode,
           approved_by: approvedBy,
           created_by_email: state.currentEmail,
-          created_at: '',
+          created_at: nowIso,
           offline_created_at: nowIso,
           device_id: state.deviceId,
           updated_by_email: '',
@@ -3029,115 +3285,80 @@
         saveExpensesToLocalStorage();
         renderOfficialExpenseCard(offlineExpense);
         renderReceiptsList();
+        renderDashboardView();
         renderCashbookDashboard();
         showToast('آف لائن خرچ واؤچر "عارضی نمبر" کے ساتھ محفوظ کر لیا گیا۔', 'info');
         return;
       }
 
-      requireWriterSession(() => {
-        const nowIso = new Date().toISOString();
+      const tempOnlineId = 'EXP-ONLINE-' + Date.now();
+      const created = {
+        voucher_no: allocateNextExpenseNumberClient(),
+        temp_id: tempOnlineId,
+        sync_status: 'saved_locally',
+        date_formatted: dateFormatted,
+        hijri_date: hijriDate,
+        payee_name: payeeName,
+        payee_phone: payeePhone,
+        category: category,
+        description: desc,
+        amount_numeric: amountVal,
+        amount_words: amountWords,
+        payment_mode: paymentMode,
+        approved_by: approvedBy,
+        created_by_email: state.currentEmail,
+        created_at: nowIso,
+        offline_created_at: nowIso,
+        device_id: state.deviceId,
+        updated_by_email: '',
+        updated_at: nowIso,
+        version: 1,
+        deleted: false
+      };
 
-        if (editVoucherNo) {
-          const existingIdx = state.expenses.findIndex((e) => e.voucher_no === editVoucherNo);
-          if (existingIdx === -1) {
-            showToast('مطلوبہ خرچ واؤچر ریکارڈ میں نہیں ملا۔', 'error');
-            return;
+      state.expenses.unshift(created);
+      saveExpensesToLocalStorage();
+      renderOfficialExpenseCard(created);
+      renderReceiptsList();
+      renderDashboardView();
+      renderCashbookDashboard();
+
+      const expPreviewCol = document.querySelector('#viewExpense .print-only-container');
+      const expFormCol = document.getElementById('expenseFormCol');
+      if (expPreviewCol && expFormCol && window.innerWidth < 1024) {
+        expPreviewCol.classList.remove('hidden');
+        expFormCol.classList.add('hidden');
+      }
+
+      showToast('خرچ واؤچر محفوظ ہو گیا۔ گوگل شیٹ پر سنک کیا جا رہا ہے...', 'info');
+      const tokenForServer = state.currentEmail === 'atiqgorayah@gmail.com' ? 'SIM_VALID_OWNER_TOKEN' : 'SIM_VALID_IMAM_TOKEN';
+
+      callLiveBackend(
+        {
+          action: 'createOrSyncExpenses',
+          idToken: tokenForServer,
+          sessionToken: state.writerSessionToken || 'DIRECT_AUTHORIZED_ADMIN_SESSION',
+          items: [created]
+        },
+        (err, res) => {
+          const respExpenses = (res && (res.expenses || res.items)) || [];
+          if (!err && res && res.ok && Array.isArray(respExpenses) && respExpenses[0]) {
+            const serverExp = respExpenses[0];
+            created.voucher_no = serverExp.voucher_no || created.voucher_no;
+            created.sync_status = 'synced';
+            created.created_at = serverExp.created_at || created.created_at;
+            created.updated_at = serverExp.updated_at || created.updated_at;
+            saveExpensesToLocalStorage();
+            renderOfficialExpenseCard(created);
+            renderReceiptsList();
+            renderDashboardView();
+            renderCashbookDashboard();
+            showToast(`✅ ماشاء اللہ! خرچ واؤچر گوگل شیٹ میں محفوظ ہو گیا: ${created.voucher_no}`, 'success');
+          } else {
+            showToast('واؤچر موبائل میں محفوظ ہے۔ (انٹرنیٹ بحال ہونے پر خودکار سنک ہو جائے گا)', 'info');
           }
-          const existing = state.expenses[existingIdx];
-          const updated = {
-            ...existing,
-            payee_name: payeeName,
-            payee_phone: payeePhone,
-            category: category,
-            description: desc,
-            payment_mode: paymentMode,
-            amount_numeric: amountVal,
-            amount_words: amountWords,
-            approved_by: approvedBy,
-            date_formatted: dateFormatted,
-            hijri_date: hijriDate,
-            updated_by_email: state.currentEmail,
-            updated_at: nowIso,
-            version: Number(existing.version) + 1
-          };
-          state.expenses[existingIdx] = updated;
-          saveExpensesToLocalStorage();
-          document.getElementById('editVoucherNo').value = '';
-          document.getElementById('expenseEditModeIndicator').classList.add('hidden');
-          document.getElementById('expenseFormHeading').textContent = 'نیا خرچ / ادائیگی واؤچر';
-          renderOfficialExpenseCard(updated);
-          renderReceiptsList();
-          renderCashbookDashboard();
-          showToast('خرچ واؤچر میں ترمیم کامیابی سے محفوظ ہو گئی۔', 'success');
-        } else {
-          const tempOnlineId = 'EXP-ONLINE-' + Date.now();
-          const created = {
-            voucher_no: '',
-            temp_id: tempOnlineId,
-            sync_status: 'waiting_sync',
-            date_formatted: dateFormatted,
-            hijri_date: hijriDate,
-            payee_name: payeeName,
-            payee_phone: payeePhone,
-            category: category,
-            description: desc,
-            amount_numeric: amountVal,
-            amount_words: amountWords,
-            payment_mode: paymentMode,
-            approved_by: approvedBy,
-            created_by_email: state.currentEmail,
-            created_at: nowIso,
-            offline_created_at: nowIso,
-            device_id: state.deviceId,
-            updated_by_email: '',
-            updated_at: nowIso,
-            version: 1,
-            deleted: false
-          };
-
-          showToast('خرچ واؤچر سرور پر محفوظ کیا جا رہا ہے...', 'info');
-          const tokenForServer = state.currentEmail === 'atiqgorayah@gmail.com' ? 'SIM_VALID_OWNER_TOKEN' : 'SIM_VALID_IMAM_TOKEN';
-
-          callLiveBackend(
-            {
-              action: 'createOrSyncExpenses',
-              idToken: tokenForServer,
-              sessionToken: state.writerSessionToken || 'DIRECT_AUTHORIZED_ADMIN_SESSION',
-              items: [created]
-            },
-            (err, res) => {
-              if (!err && res && res.ok && Array.isArray(res.expenses) && res.expenses[0]) {
-                const serverExp = res.expenses[0];
-                created.voucher_no = serverExp.voucher_no || allocateNextExpenseNumberClient();
-                created.sync_status = 'synced';
-                created.created_at = serverExp.created_at || nowIso;
-                created.updated_at = serverExp.updated_at || nowIso;
-
-                const existingIdx = state.expenses.findIndex(e => e.temp_id === tempOnlineId || (e.voucher_no && e.voucher_no === created.voucher_no));
-                if (existingIdx !== -1) {
-                  state.expenses[existingIdx] = created;
-                } else {
-                  state.expenses.unshift(created);
-                }
-                saveExpensesToLocalStorage();
-                renderOfficialExpenseCard(created);
-                renderReceiptsList();
-                renderCashbookDashboard();
-                showToast(`ماشاء اللہ! خرچ واؤچر کامیابی سے محفوظ ہو گیا: ${created.voucher_no}`, 'success');
-              } else {
-                created.voucher_no = '';
-                created.sync_status = 'saved_locally';
-                state.expenses.unshift(created);
-                saveExpensesToLocalStorage();
-                renderOfficialExpenseCard(created);
-                renderReceiptsList();
-                renderCashbookDashboard();
-                showToast('سرور سے رابطہ نہ ہو سکا۔ واؤچر عارضی نمبر کے ساتھ لوکل محفوظ کر لیا گیا۔', 'warning');
-              }
-            }
-          );
         }
-      });
+      );
     }
 
     // DigiKhata-Style CashBook Calculator & Dashboard
@@ -4903,15 +5124,46 @@
             items: pendingReceipts
           },
           (err, res) => {
+            const items = (res && (res.items || res.receipts)) || [];
             if (!err && res && res.ok) {
               for (const r of pendingReceipts) {
+                const match = items.find((s) => s.temp_id && s.temp_id === r.temp_id);
+                if (match && match.receipt_no) r.receipt_no = match.receipt_no;
                 r.sync_status = 'synced';
               }
               saveReceiptsToLocalStorage();
+              renderReceiptsList();
               renderDashboardView();
+              renderCashbookDashboard();
               showToast(`✅ تمام ${pendingReceipts.length} رسیدیں گوگل شیٹ میں کامیابی سے اپڈیٹ ہو گئیں!`, 'success');
             } else {
               showToast('⚠️ گوگل شیٹ سرور سے رابطہ نہ ہو سکا۔ تصدیق کریں کہ ایپس اسکرپٹ URL درست ہے اور انٹرنیٹ فعال ہے۔', 'warning');
+            }
+          }
+        );
+      }
+
+      if (pendingExpenses.length > 0) {
+        callLiveBackend(
+          {
+            action: 'createOrSyncExpenses',
+            idToken: token,
+            sessionToken: state.writerSessionToken || 'DIRECT_AUTHORIZED_ADMIN_SESSION',
+            items: pendingExpenses
+          },
+          (err, res) => {
+            const respExp = (res && (res.expenses || res.items)) || [];
+            if (!err && res && res.ok) {
+              for (const e of pendingExpenses) {
+                const match = respExp.find((s) => s.temp_id && s.temp_id === e.temp_id);
+                if (match && match.voucher_no) e.voucher_no = match.voucher_no;
+                e.sync_status = 'synced';
+              }
+              saveExpensesToLocalStorage();
+              renderReceiptsList();
+              renderDashboardView();
+              renderCashbookDashboard();
+              showToast(`✅ تمام ${pendingExpenses.length} ادائیگی واؤچرز گوگل شیٹ میں سنک ہو گئے!`, 'success');
             }
           }
         );
@@ -4983,7 +5235,29 @@
         document.getElementById('formHeading').textContent = 'نئی رسید بنائیں';
         renderOfficialReceiptCard(updated);
         renderReceiptsList();
+        renderDashboardView();
+        renderCashbookDashboard();
         showToast(`رسید ${updated.receipt_no} میں ترمیم محفوظ ہو گئی۔`, 'success');
+
+        if (!state.isOfflineSim && navigator.onLine && updated.receipt_no) {
+          const tokenForServer = state.currentEmail === 'atiqgorayah@gmail.com' ? 'SIM_VALID_OWNER_TOKEN' : 'SIM_VALID_IMAM_TOKEN';
+          callLiveBackend(
+            {
+              action: 'editReceipt',
+              idToken: tokenForServer,
+              sessionToken: state.writerSessionToken || 'DIRECT_AUTHORIZED_ADMIN_SESSION',
+              receipt: { ...updated, version: Number(existing.version || 1) }
+            },
+            (err, res) => {
+              if (!err && res && res.ok && res.receipt) {
+                state.receipts[existingIdx] = res.receipt;
+                saveReceiptsToLocalStorage();
+                renderOfficialReceiptCard(res.receipt);
+                renderReceiptsList();
+              }
+            }
+          );
+        }
         return;
       }
 
@@ -5051,11 +5325,18 @@
         (err, res) => {
           const items = (res && (res.items || res.receipts)) || [];
           if (!err && res && res.ok && Array.isArray(items) && items.length > 0) {
+            const serverRec = items[0];
+            if (serverRec.receipt_no) created.receipt_no = serverRec.receipt_no;
+            if (serverRec.created_by_email) created.created_by_email = serverRec.created_by_email;
+            if (serverRec.created_at) created.created_at = serverRec.created_at;
+            if (serverRec.updated_at) created.updated_at = serverRec.updated_at;
             created.sync_status = 'synced';
             saveReceiptsToLocalStorage();
             renderOfficialReceiptCard(created);
             renderReceiptsList();
-            showToast(`✅ الحمد للہ! رسید ${assignedReceiptNo} گوگل شیٹ میں کامیابی سے منتقل ہو گئی۔`, 'success');
+            renderDashboardView();
+            renderCashbookDashboard();
+            showToast(`✅ الحمد للہ! رسید ${created.receipt_no} گوگل شیٹ میں کامیابی سے منتقل ہو گئی۔`, 'success');
           } else {
             console.warn('Google Sheet background sync notice:', err || res);
             showToast(`رسید ${assignedReceiptNo} موبائل میں محفوظ ہے۔ (انٹرنیٹ یا شیٹ URL بحال ہونے پر خودکار سنک ہو جائے گی)`, 'info');
@@ -5064,30 +5345,15 @@
       );
     }
 
-    // Sync pending offline receipts in deterministic order (offline_created_at + device_id)
+    // Sync pending offline receipts & expenses in deterministic order (offline_created_at + device_id)
     function syncPendingOfflineReceipts() {
-      const pending = state.receipts.filter((r) => !r.deleted && r.sync_status !== 'synced');
-      if (pending.length === 0) {
-        showToast('سنک کرنے کے لیے کوئی آف لائن رسید زیرِ انتظار نہیں ہے۔', 'info');
+      const pendingReceipts = (state.receipts || []).filter((r) => !r.deleted && r.sync_status !== 'synced');
+      const pendingExpenses = (state.expenses || []).filter((e) => !e.deleted && e.sync_status !== 'synced');
+      if (pendingReceipts.length === 0 && pendingExpenses.length === 0) {
+        showToast('سنک کرنے کے لیے کوئی آف لائن رسید یا واؤچر زیرِ انتظار نہیں ہے۔', 'info');
         return;
       }
-
-      requireWriterSession(() => {
-        const sorted = sortPendingOfflineReceipts(pending);
-        const nowIso = new Date().toISOString();
-        for (const item of sorted) {
-          item.receipt_no = allocateNextServerReceiptNo();
-          item.sync_status = 'synced';
-          item.created_at = nowIso;
-          item.updated_at = nowIso;
-        }
-        saveReceiptsToLocalStorage();
-        if (state.activePreviewReceipt) {
-          renderOfficialReceiptCard(state.activePreviewReceipt);
-        }
-        renderReceiptsList();
-        showToast(`${sorted.length} آف لائن رسیدیں ترتیب وار حتمی نمبروں کے ساتھ سنک ہو گئیں!`, 'success');
-      });
+      pushAllPendingToGoogleSheet();
     }
 
     // Switch Active Tab
@@ -5151,7 +5417,8 @@
         if (state.isOfflineSim || !navigator.onLine) return;
         state.lastUpdatedServerTime = new Date().toISOString();
         updateSessionBadgeUi();
-      }, APP_CONFIG.POLL_SECONDS * 1000);
+        pollLiveReceiptsFromServer(false);
+      }, 15000);
     }
 
     // Wire up all DOM Event Listeners on load
@@ -5231,6 +5498,20 @@
       document.getElementById('inputDonorPhone').value = '';
       document.getElementById('displayAmountWords').textContent = '—';
       if (state.receipts && state.receipts[0]) state.receipts[0].receiver_name = 'مولانا محمد قمر (7814592-0345)';
+      try {
+        const savedEmail = (localStorage.getItem('masjid_ghousia_current_email') || '').trim().toLowerCase();
+        if (savedEmail && APP_CONFIG.ALLOWED_EMAILS.includes(savedEmail)) {
+          state.currentEmail = savedEmail;
+          const qInp = document.getElementById('inputQuickGmailVerify');
+          if (qInp) qInp.value = savedEmail;
+          const mInp = document.getElementById('inputVerifyGmail');
+          if (mInp) mInp.value = savedEmail;
+          const badge = document.getElementById('currentUserBadge');
+          if (badge) {
+            badge.textContent = savedEmail === 'atiqgorayah@gmail.com' ? 'فعال صارف: atiqg (مالک)' : 'فعال صارف: qamar (امام و منتظم)';
+          }
+        }
+      } catch (e) {}
       loadReceiptsFromLocalStorage();
       loadExpensesFromLocalStorage();
       const expDateEl = document.getElementById('inputExpenseDateFormatted');
@@ -5335,17 +5616,22 @@
           return false;
         }
         state.currentEmail = clean;
+        try {
+          localStorage.setItem('masjid_ghousia_current_email', clean);
+        } catch (e) {}
         const quickInput = document.getElementById('inputQuickGmailVerify');
         if (quickInput) quickInput.value = clean;
         const modalInput = document.getElementById('inputVerifyGmail');
         if (modalInput) modalInput.value = clean;
         document.getElementById('unauthorizedScreen').classList.add('hidden');
-        document.getElementById('viewCreate').classList.remove('hidden');
         const badge = document.getElementById('currentUserBadge');
         if (badge) {
           badge.textContent = clean === 'atiqgorayah@gmail.com' ? 'فعال صارف: atiqg (مالک)' : 'فعال صارف: qamar (امام و منتظم)';
           badge.className = 'px-3 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-900 border border-emerald-300';
         }
+        updateDeveloperVisibility();
+        renderDashboardView();
+        pollLiveReceiptsFromServer(false);
         showToast(clean === 'atiqgorayah@gmail.com' ? 'مالک جی میل اکاؤنٹ (atiqg) کے ساتھ سائن ان فعال ہے۔' : 'امام و منتظم جی میل اکاؤنٹ (qamar) کے ساتھ سائن ان فعال ہے۔', 'success');
         return true;
       }

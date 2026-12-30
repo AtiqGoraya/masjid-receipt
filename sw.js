@@ -9,7 +9,7 @@
  * 4. نئی اپڈیٹ آنے پر بیک گراؤنڈ میں نیا کیش لائے اور صارف کو مطلع کرے۔
  */
 
-const CACHE_NAME = 'masjid-ghousia-shell-v2.1.0';
+const CACHE_NAME = 'masjid-ghousia-shell-v2.2.0';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
